@@ -128,7 +128,9 @@ Works with **Cursor**, **Claude Desktop**, **Antigravity**, **VS Code**, and any
 
 ## Read images and charts
 
-Ask your agent to explain an image or chart on a page URL. `fetch_visual_context` uses your saved Chrome session and returns the page text with up to six visuals. It keeps the original PNG, JPEG, GIF, or WebP files and captures individual charts drawn in the browser. To interpret the images, your MCP client and model need vision support.
+`fetch_context` returns the page text together with up to six of its images (diagrams, flowcharts, screenshots), usually within a few seconds. Images stay in place in the Markdown as `![label](url)`. Images on a login-protected page's HTTPS origin can use your saved session. See [docs/images-in-fetch-context.md](../docs/images-in-fetch-context.md).
+
+For charts drawn in the page (canvas or SVG), ask your agent to use `fetch_visual_context`. It uses your saved Chrome session and returns the page text with up to six visuals. It keeps the original PNG, JPEG, GIF, or WebP files and captures individual charts drawn in the browser. To interpret the images, your MCP client and model need vision support.
 
 ## Check your version and update
 

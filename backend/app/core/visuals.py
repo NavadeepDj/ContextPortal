@@ -2,22 +2,30 @@
 
 import asyncio
 import ipaddress
+import logging
 import socket
+import struct
 from functools import lru_cache
 from typing import Any
-from urllib.parse import urldefrag, urlsplit, urlunsplit
+from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
 
+import httpx
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Locator, Page, Request, Response
 from pydantic import BaseModel
 
 from app.core.retriever import (
+    USER_AGENT,
     ContextResult,
     FetchError,
+    _same_origin,
     extract_browser_context,
+    get_context,
     open_browser_page,
 )
 from app.core.security import validate_url_policy
+
+logger = logging.getLogger(__name__)
 
 MAX_VISUALS = 6
 MAX_VISUAL_BYTES = 2 * 1024 * 1024
@@ -41,6 +49,7 @@ class PageVisual(BaseModel):
     data: bytes
     mime_type: str
     label: str
+    source_url: str | None = None
 
 
 class VisualContext(BaseModel):
@@ -61,17 +70,20 @@ def _is_public_ip(address: str) -> bool:
 
 class _BrowserURLPolicy:
     def __init__(self) -> None:
-        # Cache only for one browser fetch. Chrome still performs its own resolution.
-        self._hostname_is_public = lru_cache(maxsize=128)(self._resolve_public)
+        self._resolve_host = lru_cache(maxsize=128)(self._resolve_public)
 
     @staticmethod
-    def _resolve_public(hostname: str) -> bool:
-        addresses = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
-        return bool(addresses) and all(
-            _is_public_ip(str(addr[4][0])) for addr in addresses
-        )
+    def _resolve_public(hostname: str) -> str | None:
+        records = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+        addresses = [str(record[4][0]) for record in records]
+        if addresses and all(_is_public_ip(address) for address in addresses):
+            return addresses[0]
+        return None
 
     def check(self, url: str) -> None:
+        self.public_address(url)
+
+    def public_address(self, url: str) -> str:
         try:
             validate_url_policy(url)
             parsed = urlsplit(url)
@@ -82,15 +94,17 @@ class _BrowserURLPolicy:
                 "URLs containing credentials are forbidden by security policy"
             )
         try:
-            allowed = self._hostname_is_public(parsed.hostname or "")
+            hostname = parsed.hostname or ""
+            address = self._resolve_host(hostname.encode("idna").decode("ascii"))
         except (OSError, ValueError):
             raise VisualURLPolicyError(
                 "Could not resolve the URL to a public address"
             ) from None
-        if not allowed:
+        if address is None:
             raise VisualURLPolicyError(
                 "Access to non-public addresses is forbidden by security policy"
             )
+        return address
 
     def attach(self, page: Page) -> None:
         session = page.context.new_cdp_session(page)
@@ -239,3 +253,212 @@ def _fetch_visual_context_sync(url: str) -> VisualContext:
 
 async def get_visual_context(url: str) -> VisualContext:
     return await asyncio.to_thread(_fetch_visual_context_sync, url)
+
+
+# ── fast HTTP image path (no browser) ─────────────────────────────────────────
+
+DOWNLOAD_CONCURRENCY = 8
+DOWNLOAD_REQUEST_TIMEOUT = 5.0
+DOWNLOAD_DEADLINE = 8.0
+MAX_IMAGE_REDIRECTS = 3
+MIN_IMAGE_BYTES = 1024
+MIN_IMAGE_SIDE = 32
+IMAGE_ACCEPT = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5"
+
+
+def _sniff_mime(data: bytes) -> str | None:
+    """Detect PNG, JPEG, GIF or WebP from magic bytes. Headers are ignored."""
+    for mime_type, signatures in RASTER_SIGNATURES.items():
+        for signature in signatures:
+            if not data.startswith(signature):
+                continue
+            if mime_type == "image/webp" and data[8:12] != b"WEBP":
+                continue
+            return mime_type
+    return None
+
+
+def _image_size(data: bytes, mime_type: str) -> tuple[int, int] | None:
+    """Cheap width/height read for PNG, GIF and JPEG. None when unknown."""
+    if mime_type == "image/png" and len(data) >= 24:
+        width, height = struct.unpack(">II", data[16:24])
+        return width, height
+    if mime_type == "image/gif" and len(data) >= 10:
+        width, height = struct.unpack("<HH", data[6:10])
+        return width, height
+    if mime_type == "image/jpeg":
+        index = 2
+        while index + 9 <= len(data) and data[index] == 0xFF:
+            marker = data[index + 1]
+            if marker == 0xFF:
+                index += 1
+                continue
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = struct.unpack(">HH", data[index + 5 : index + 9])
+                return width, height
+            if marker == 0xD8 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                index += 2
+                continue
+            (segment_length,) = struct.unpack(">H", data[index + 2 : index + 4])
+            index += 2 + segment_length
+    return None
+
+
+def _peer_is_public(response: httpx.Response) -> bool:
+    stream = response.extensions.get("network_stream")
+    if stream is None:
+        return False
+    peer = stream.get_extra_info("server_addr")
+    if not peer:
+        return False
+    try:
+        return _is_public_ip(str(peer[0]))
+    except ValueError:
+        return False
+
+
+async def _read_image_body(response: httpx.Response) -> bytes | None:
+    declared = response.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > MAX_VISUAL_BYTES:
+        return None
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > MAX_VISUAL_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _download_image(
+    client: httpx.AsyncClient,
+    policy: _BrowserURLPolicy,
+    page_url: str,
+    url: str,
+    cookie: str | None,
+) -> PageVisual | None:
+    current = url
+    page = httpx.URL(page_url)
+    for hop in range(MAX_IMAGE_REDIRECTS + 1):
+        target = httpx.URL(current)
+        address = await asyncio.to_thread(policy.public_address, str(target))
+        same_origin = _same_origin(page_url, str(target))
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": IMAGE_ACCEPT,
+            "Accept-Encoding": "identity",
+            "Host": target.netloc.decode("ascii"),
+        }
+        if page.scheme != "https" or target.scheme == "https":
+            headers["Referer"] = (
+                str(page.copy_with(username=None, password=None, fragment=None))
+                if same_origin
+                else f"{page.scheme}://{page.netloc.decode('ascii')}/"
+            )
+        # Connect to the validated IP and verify TLS against the original host.
+        request = client.build_request(
+            "GET",
+            target.copy_with(host=address),
+            headers=headers,
+            extensions={"sni_hostname": target.raw_host.decode("ascii")},
+        )
+        request.headers.pop("cookie", None)
+        if hop == 0 and cookie and same_origin and target.scheme == "https":
+            request.headers["Cookie"] = cookie
+        response = await client.send(request, stream=True)
+        try:
+            if not _peer_is_public(response):
+                return None
+            if response.is_redirect:
+                location = response.headers.get("location")
+                if not location:
+                    return None
+                current = urljoin(current, location)
+                continue
+            if response.status_code != 200 or response.headers.get(
+                "content-encoding", "identity"
+            ) != "identity":
+                return None
+            data = await _read_image_body(response)
+        finally:
+            await response.aclose()
+        break
+    else:
+        return None
+
+    if data is None or len(data) < MIN_IMAGE_BYTES:
+        return None
+    mime_type = _sniff_mime(data)
+    if mime_type is None:
+        return None
+    size = _image_size(data, mime_type)
+    if size is not None and (min(size) < MIN_IMAGE_SIDE or size[0] * size[1] > MAX_IMAGE_PIXELS):
+        return None
+    return PageVisual(data=data, mime_type=mime_type, label="", source_url=url)
+
+
+async def download_images(result: ContextResult) -> list[PageVisual]:
+    """Download the page's images over HTTP. Never raises; partial results on deadline."""
+    urls = result.image_urls[:MAX_CANDIDATES]
+    if not urls:
+        return []
+    cookies = result._image_cookies
+    alts = result._image_alts
+    policy = _BrowserURLPolicy()
+    semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+    completed: dict[int, PageVisual] = {}
+
+    async def fetch(index: int, url: str, client: httpx.AsyncClient) -> None:
+        async with semaphore:
+            try:
+                visual = await _download_image(
+                    client, policy, result.url, url, cookies.get(url)
+                )
+            except Exception:
+                logger.debug("Image download failed.")
+                return
+        if visual is not None:
+            completed[index] = visual
+
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=DOWNLOAD_REQUEST_TIMEOUT,
+            trust_env=False,
+            # A connection to a shared IP must not be reused across HTTPS hosts.
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as client:
+            tasks = [
+                asyncio.create_task(fetch(index, url, client))
+                for index, url in enumerate(urls)
+            ]
+            _, pending = await asyncio.wait(tasks, timeout=DOWNLOAD_DEADLINE)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+    except Exception:
+        logger.debug("Image download aborted.")
+
+    visuals: list[PageVisual] = []
+    seen: set[bytes] = set()
+    remaining = MAX_TOTAL_BYTES
+    for index in sorted(completed):
+        if len(visuals) >= MAX_VISUALS:
+            break
+        visual = completed[index]
+        if visual.data in seen or len(visual.data) > remaining:
+            continue
+        alt = " ".join(alts.get(urls[index], "").split())[:180]
+        visuals.append(visual.model_copy(update={"label": alt or "Embedded image"}))
+        seen.add(visual.data)
+        remaining -= len(visual.data)
+    return visuals
+
+
+async def get_context_with_images(url: str) -> VisualContext:
+    """Fetch the page text and its images over HTTP, without the browser for images."""
+    result = await get_context(url)
+    visuals = await download_images(result)
+    return VisualContext(context=result, visuals=visuals)

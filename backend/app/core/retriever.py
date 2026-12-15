@@ -1,18 +1,21 @@
 import asyncio
 import logging
+import re
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import markdownify
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, sync_playwright
 from playwright.sync_api import Response as BrowserResponse
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from readability import Document
 
 logger = logging.getLogger(__name__)
@@ -46,6 +49,12 @@ class ContextResult(BaseModel):
     retrieval_method: str
     # None means the browser rendered content without evidence of a recovered session.
     authenticated: bool | None
+    # Absolute http(s) image URLs in document order, matching the Markdown images.
+    image_urls: list[str] = []
+    # Internal only: never serialized. Cookie headers for protected images, by URL.
+    _image_cookies: dict[str, str] = PrivateAttr(default_factory=dict)
+    # Internal only: alt text per image URL, used as visual labels.
+    _image_alts: dict[str, str] = PrivateAttr(default_factory=dict)
 
     @property
     def authentication_label(self) -> str:
@@ -83,22 +92,243 @@ SPA_MARKERS = [
 # ── shared extraction helper ───────────────────────────────────────────────────
 
 
-def _extract_content(html: str) -> tuple[str, str]:
-    """Single source of truth: HTML → (markdown, title)."""
-    doc = Document(html)
+@dataclass
+class _Extraction:
+    markdown: str
+    title: str | None
+    image_urls: list[str] = field(default_factory=list)
+    image_alts: dict[str, str] = field(default_factory=dict)
+
+
+# Inline images are kept in these parents instead of being reduced to alt text.
+KEEP_IMAGES_IN = [
+    "a",
+    "b",
+    "blockquote",
+    "caption",
+    "dd",
+    "div",
+    "dt",
+    "em",
+    "figcaption",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "i",
+    "li",
+    "p",
+    "span",
+    "strong",
+    "td",
+    "th",
+]
+LAZY_IMAGE_ATTRS = ("data-src", "data-original", "data-lazy-src")
+SRCSET_ATTRS = ("data-srcset", "srcset")
+
+
+def _attr(tag: Tag, name: str) -> str:
+    value = tag.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def _size_attr(tag: Tag, name: str) -> int | None:
+    match = re.match(r"\s*(\d+)", _attr(tag, name))
+    return int(match.group(1)) if match else None
+
+
+def _absolute_http_url(value: str, base: str) -> str | None:
+    value = value.strip()
+    if not value or value.startswith("data:"):
+        return None
+    try:
+        absolute = urljoin(base, value)
+        parsed = urlsplit(absolute)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return absolute
+
+
+def _largest_srcset_url(srcset: str) -> str | None:
+    """Pick the widest w/x candidate, else the last one listed."""
+    best: str | None = None
+    best_score = -1.0
+    last: str | None = None
+    for entry in re.split(r",\s+", srcset.strip()):
+        parts = entry.split()
+        if not parts:
+            continue
+        last = parts[0]
+        if len(parts) < 2 or parts[1][-1:] not in ("w", "x"):
+            continue
+        number = parts[1][:-1]
+        if not number.replace(".", "", 1).isdigit():
+            continue
+        score = float(number)
+        if score >= best_score:
+            best, best_score = parts[0], score
+    return best if best is not None else last
+
+
+def _image_source(img: Tag, base: str) -> str | None:
+    """Return the real absolute http(s) URL of an <img>, or None."""
+    for value in (_attr(img, "src"), *(_attr(img, a) for a in LAZY_IMAGE_ATTRS)):
+        url = _absolute_http_url(value, base)
+        if url is not None:
+            return url
+    for srcset_attr in SRCSET_ATTRS:
+        srcset = _largest_srcset_url(_attr(img, srcset_attr))
+        url = _absolute_http_url(srcset or "", base)
+        if url is not None:
+            return url
+    picture = img.parent
+    if isinstance(picture, Tag) and picture.name == "picture":
+        for source in picture.find_all("source"):
+            srcset = _largest_srcset_url(_attr(source, "srcset"))
+            url = _absolute_http_url(srcset or "", base)
+            if url is not None:
+                return url
+    return None
+
+
+def _clean_alt(alt: str) -> str:
+    return " ".join(alt.split())
+
+
+def _image_caption(img: Tag) -> str:
+    """Label fallback when alt is empty: the title attribute or the figure caption."""
+    title = _clean_alt(_attr(img, "title"))
+    if title:
+        return title
+    figure = img.find_parent("figure")
+    caption = figure.find("figcaption") if isinstance(figure, Tag) else None
+    return _clean_alt(caption.get_text(" ")) if isinstance(caption, Tag) else ""
+
+
+MAX_ICON_SIDE = 32
+
+
+def _normalize_images(soup: BeautifulSoup, page_url: str) -> None:
+    """Rewrite <img> tags in place to absolute src URLs, or to their alt text."""
+    base_tag = soup.find("base", href=True)
+    base = page_url
+    if isinstance(base_tag, Tag):
+        base = _absolute_http_url(_attr(base_tag, "href"), page_url) or page_url
+    for img in soup.find_all("img"):
+        width = _size_attr(img, "width")
+        height = _size_attr(img, "height")
+        if (width is not None and width <= 2) or (height is not None and height <= 2):
+            img.decompose()
+            continue
+        # Shown at icon size (avatars, logos, UI glyphs): keep only the alt text.
+        is_icon = (width is not None and width <= MAX_ICON_SIDE) or (
+            height is not None and height <= MAX_ICON_SIDE
+        )
+        url = None if is_icon else _image_source(img, base)
+        if url is None:
+            alt = _clean_alt(_attr(img, "alt"))
+            if alt:
+                img.replace_with(alt)
+            else:
+                img.decompose()
+            continue
+        for name in ("srcset", *SRCSET_ATTRS, *LAZY_IMAGE_ATTRS):
+            if name in img.attrs:
+                del img[name]
+        img["src"] = url
+
+
+MAIN_CONTENT_SELECTORS = ("main", '[role="main"]', "article")
+MAIN_CONTENT_NOISE = (
+    "script, style, noscript, template, nav, header, footer, aside, form, "
+    'dialog, [role="navigation"], [role="banner"], [role="contentinfo"], '
+    '[aria-hidden="true"], [hidden]'
+)
+
+
+def _main_content(soup: BeautifulSoup) -> BeautifulSoup | None:
+    """The page's own single <main>/<article> region, with chrome removed.
+
+    Readability scores blocks by text density, so on component-based sites
+    (React, docs portals) it drops <figure> blocks, callouts and short
+    sections. Those are often the diagrams and screenshots that matter most.
+    When the page marks up its main region, trust it instead.
+    """
+    for selector in MAIN_CONTENT_SELECTORS:
+        matches = soup.select(selector)
+        # Apps often nest <main> inside <main>; only the outermost region counts.
+        regions = [
+            region
+            for region in matches
+            if not any(other in region.parents for other in matches)
+        ]
+        if len(regions) != 1:
+            continue
+        region = BeautifulSoup(str(regions[0]), "lxml")
+        for noise in region.select(MAIN_CONTENT_NOISE):
+            noise.decompose()
+        # Buttons are controls (filters, menus), except accordion triggers inside
+        # a heading, where the button text is the heading (FAQ questions).
+        for button in region.find_all("button"):
+            if button.find_parent(["h1", "h2", "h3", "h4", "h5", "h6"]):
+                button.unwrap()
+            else:
+                button.decompose()
+        if len(region.get_text(" ", strip=True)) >= MIN_CONTENT_CHARS:
+            return region
+    return None
+
+
+def _extract_document(html: str, base_url: str | None = None) -> _Extraction:
+    """Single source of truth: HTML → Markdown, title and image URLs."""
+    soup = BeautifulSoup(html, "lxml")
+    _normalize_images(soup, base_url or "")
+    doc = Document(str(soup))
     title = doc.title()
-    main_html = doc.summary()
-    soup = BeautifulSoup(main_html, "lxml")
+    summary = _main_content(soup) or BeautifulSoup(doc.summary(), "lxml")
+
+    image_urls: list[str] = []
+    image_alts: dict[str, str] = {}
+    for img in summary.find_all("img"):
+        url = _attr(img, "src")
+        if not url:
+            img.decompose()
+            continue
+        alt = _clean_alt(_attr(img, "alt"))
+        if url not in image_alts:
+            image_urls.append(url)
+            image_alts[url] = alt or _image_caption(img)
+        # Escape brackets so the alt text cannot break the Markdown image syntax.
+        img["alt"] = alt.replace("[", "\\[").replace("]", "\\]")
+
     md = markdownify.markdownify(
-        str(soup), heading_style="ATX", strip=["script", "style", "img"]
+        str(summary),
+        heading_style="ATX",
+        strip=["script", "style"],
+        keep_inline_images_in=KEEP_IMAGES_IN,
     )
     md = "\n".join([line for line in md.splitlines() if line.strip() or line == ""])
-    return md.strip(), title
+    return _Extraction(
+        markdown=md.strip(),
+        title=title,
+        image_urls=image_urls,
+        image_alts=image_alts,
+    )
 
 
-async def extract_markdown(html: str) -> tuple[str, str]:
+def _extract_content(html: str, base_url: str | None = None) -> tuple[str, str]:
+    """HTML → (markdown, title)."""
+    extraction = _extract_document(html, base_url)
+    return extraction.markdown, extraction.title or ""
+
+
+async def extract_markdown(html: str, base_url: str | None = None) -> tuple[str, str]:
     """Async shim kept for backwards compatibility — delegates to _extract_content."""
-    return _extract_content(html)
+    return _extract_content(html, base_url)
 
 
 # ── HTTP fetch ────────────────────────────────────────────────────────────────
@@ -187,17 +417,16 @@ async def _fetch_public(url: str) -> ContextResult | None:
                     logger.info("SPA shell markers detected in public fetch.")
                     return None
 
-                md, title = await extract_markdown(response.text)
+                extraction = _extract_document(response.text, final_url)
 
-                if len(md.strip()) < MIN_CONTENT_CHARS:
+                if len(extraction.markdown.strip()) < MIN_CONTENT_CHARS:
                     logger.info("Public fetch returned too little content.")
                     return None
 
-                return ContextResult(
+                return _result_with_images(
                     url=final_url,
-                    title=title,
-                    content=md,
-                    content_type="text/markdown",
+                    title=extraction.title,
+                    extraction=extraction,
                     retrieval_method="http",
                     authenticated=False,
                 )
@@ -343,16 +572,57 @@ def open_browser_page(
             browser_context.close()
 
 
+def _result_with_images(
+    *,
+    url: str,
+    title: str | None,
+    extraction: _Extraction,
+    retrieval_method: str,
+    authenticated: bool | None,
+) -> ContextResult:
+    result = ContextResult(
+        url=url,
+        title=title,
+        content=extraction.markdown,
+        retrieval_method=retrieval_method,
+        authenticated=authenticated,
+        image_urls=extraction.image_urls,
+    )
+    result._image_alts = extraction.image_alts
+    return result
+
+
+def _image_cookie_headers(page: Page, image_urls: list[str]) -> dict[str, str]:
+    """Collect browser cookies for images on the page's HTTPS origin."""
+    headers: dict[str, str] = {}
+    if urlsplit(page.url).scheme != "https":
+        return headers
+    for image_url in image_urls:
+        try:
+            if not _same_origin(page.url, image_url):
+                continue
+            cookies = page.context.cookies([image_url])
+        except (PlaywrightError, httpx.InvalidURL):
+            continue
+        if cookies:
+            headers[image_url] = "; ".join(
+                f"{cookie['name']}={cookie['value']}" for cookie in cookies
+            )
+    return headers
+
+
 def extract_browser_context(page: Page, challenged: bool) -> ContextResult:
     """Extract Markdown and source metadata from the current browser document."""
-    md_content, title = _extract_content(page.content())
-    return ContextResult(
+    extraction = _extract_document(page.content(), page.url)
+    result = _result_with_images(
         url=page.url,
-        title=title,
-        content=md_content,
+        title=extraction.title,
+        extraction=extraction,
         retrieval_method="browser",
         authenticated=True if challenged else None,
     )
+    result._image_cookies = _image_cookie_headers(page, result.image_urls)
+    return result
 
 
 def _fetch_authenticated_sync(url: str) -> ContextResult:

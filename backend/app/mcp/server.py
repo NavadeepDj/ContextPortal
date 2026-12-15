@@ -6,10 +6,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ContentBlock, ImageContent, TextContent
 
-from app.core.retriever import ContextResult, FetchError, get_context
+from app.core.retriever import ContextResult, FetchError
 from app.core.search import format_results_as_markdown, search
 from app.core.security import validate_url_policy
-from app.core.visuals import VisualURLPolicyError, get_visual_context
+from app.core.visuals import (
+    VisualContext,
+    VisualURLPolicyError,
+    get_context_with_images,
+    get_visual_context,
+)
 
 # Initialize the MCP Server
 mcp = MCPServer(
@@ -20,7 +25,10 @@ mcp = MCPServer(
         "\n"
         "EFFICIENT USAGE (aim for 1–2 tool calls total):\n"
         "• Know the URL? → call fetch_context directly. One call. Done.\n"
-        "• Need to read an image, diagram, or chart? → call fetch_visual_context for the page URL.\n"
+        "• fetch_context also returns the page's images (diagrams, flowcharts, photos) "
+        "alongside the text when they can be downloaded.\n"
+        "• Need charts or canvas/SVG visuals rendered in the page, or fetch_context "
+        "returned no images? → call fetch_visual_context for the page URL.\n"
         "• Don't know the URL? → call search_context ONCE with a simple, "
         "natural query, pick the best URL from results, then call "
         "fetch_context on it. Two calls. Done.\n"
@@ -49,8 +57,13 @@ def _format_context(result: ContextResult) -> str:
 
 
 @mcp.tool()
-async def fetch_context(url: str) -> str:
-    """Fetch and extract clean markdown content from any URL.
+async def fetch_context(url: str) -> CallToolResult:
+    """Fetch clean markdown content and the page's images from any URL.
+
+    Returns the page text as Markdown, plus the page's images (diagrams,
+    flowcharts, photos) as PNG, JPEG, GIF, or WebP blocks when they can be
+    downloaded. Images keep their place in the Markdown and are listed with
+    their source URLs.
 
     Handles authentication automatically using the user's saved browser
     session — works on SSO-protected portals, login-walled dashboards,
@@ -66,6 +79,9 @@ async def fetch_context(url: str) -> str:
     If sign-in is needed, the tool reports authentication_required. If the
     site refuses access, it reports access_denied. Browser results can show
     Unverified when the page loaded without an observable sign-in challenge.
+
+    For charts or canvas/SVG visuals rendered in the page, or when no images
+    were returned, use fetch_visual_context instead.
     """
     if not url:
         raise ValueError("url is required")
@@ -77,18 +93,53 @@ async def fetch_context(url: str) -> str:
         # Return a formatted error message so the agent understands why it was blocked.
         # Returning a string prefixed with 'Error:' is a common pattern for LLMs
         # when we can't directly override the is_error flag in the high-level API.
-        return f"Error: {str(e)}"
+        return _text_result(f"Error: {str(e)}")
 
     # Delegate entirely to the retrieval orchestrator
     try:
-        result = await get_context(url)
+        visual_context = await get_context_with_images(url)
     except FetchError as exc:
         raise ToolError(f"{exc.code}: {exc}") from None
     except Exception:
         error = FetchError()
         raise ToolError(f"{error.code}: {error}") from None
 
-    return _format_context(result)
+    return _context_result(visual_context)
+
+
+def _text_result(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)])
+
+
+def _context_result(visual_context: VisualContext) -> CallToolResult:
+    """Markdown first, then an image list and one labeled image block per visual."""
+    content: list[ContentBlock] = [
+        TextContent(type="text", text=_format_context(visual_context.context))
+    ]
+    visuals = visual_context.visuals
+    if visuals:
+        content.append(
+            TextContent(
+                type="text",
+                text=f"Images attached: {len(visuals)}. Listed in order below.",
+            )
+        )
+    for index, visual in enumerate(visuals, start=1):
+        source = visual.source_url or visual_context.context.url
+        content.append(
+            TextContent(
+                type="text",
+                text=f"Image {index} — {visual.label} ({source})",
+            )
+        )
+        content.append(
+            ImageContent(
+                type="image",
+                data=b64encode(visual.data).decode("ascii"),
+                mime_type=visual.mime_type,
+            )
+        )
+    return CallToolResult(content=content)
 
 
 @mcp.tool()

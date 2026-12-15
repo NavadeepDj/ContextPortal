@@ -104,21 +104,22 @@ This check runs before `readability` and `markdownify` to avoid running the full
 After a successful HTTP response, extraction is handled by a single shared function used by both the HTTP and browser paths:
 
 ```python
-def _extract_content(html: str) -> tuple[str, str]:
-    doc = Document(html)          # readability-lxml: isolates main article content
-    title = doc.title()
-    main_html = doc.summary()
-    soup = BeautifulSoup(main_html, "lxml")
+def _extract_document(html: str, base_url: str | None = None) -> _Extraction:
+    soup = BeautifulSoup(html, "lxml")
+    _normalize_images(soup, base_url or "")   # absolute URLs, lazy/srcset, drop pixels
+    doc = Document(str(soup))                 # readability-lxml: isolates main content
+    ...
     md = markdownify.markdownify(
-        str(soup),
+        str(summary),
         heading_style="ATX",
-        strip=["script", "style", "img"],  # removes noise, inline images stripped
+        strip=["script", "style"],            # images are kept as ![label](url)
+        keep_inline_images_in=KEEP_IMAGES_IN,
     )
-    md = "\n".join([line for line in md.splitlines() if line.strip() or line == ""])
-    return md.strip(), title
 ```
 
-Both the HTTP tier and the Playwright browser tier call `_extract_content()`. Before this was deduplicated, fixes applied to one path silently missed the other. Having a single extraction function means any improvement (e.g. adding to the `strip` list) applies everywhere automatically.
+> **Changed after v0.6.0:** images were previously stripped (`strip=[..., "img"]`) as noise. Diagrams and flowcharts carry essential information, so they are now kept in place, and `fetch_context` also attaches the image files. See [images-in-fetch-context.md](images-in-fetch-context.md).
+
+`_extract_content(html, base_url)` remains as a thin wrapper returning `(markdown, title)`. Both the HTTP tier and the Playwright browser tier call `_extract_document()`. Before this was deduplicated, fixes applied to one path silently missed the other. Having a single extraction function means any improvement (e.g. adding to the `strip` list) applies everywhere automatically.
 
 ---
 

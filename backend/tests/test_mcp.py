@@ -18,13 +18,18 @@ from app.mcp.server import mcp
 
 @pytest.fixture
 def mock_get_context():
-    with patch("app.mcp.server.get_context", new_callable=AsyncMock) as mock:
-        mock.return_value = ContextResult(
-            url="https://example.com/redirected",
-            title="Example Title",
-            content="# Mocked Content",
-            retrieval_method="http",
-            authenticated=False,
+    with patch(
+        "app.mcp.server.get_context_with_images", new_callable=AsyncMock
+    ) as mock:
+        mock.return_value = VisualContext(
+            context=ContextResult(
+                url="https://example.com/redirected",
+                title="Example Title",
+                content="# Mocked Content",
+                retrieval_method="http",
+                authenticated=False,
+            ),
+            visuals=[],
         )
         yield mock
 
@@ -117,7 +122,7 @@ async def test_mcp_fetch_context(mock_get_context):
                     assert "SECRET" not in failure.content[0].text
 
                 visual = VisualContext(
-                    context=mock_get_context.return_value,
+                    context=mock_get_context.return_value.context,
                     visuals=[
                         PageVisual(
                             data=b"original image bytes",
@@ -228,6 +233,69 @@ async def test_mcp_search_context(mock_search):
                     "Error: SERPAPI_API_KEY environment variable is not set."
                     in result_err.content[0].text
                 )
+        finally:
+            server_task.cancel()
+            try:
+                await server_task
+            except asyncio.CancelledError:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_mcp_fetch_context_returns_text_and_image_blocks():
+    context = ContextResult(
+        url="https://example.com/docs",
+        title="Docs",
+        content="# Docs\n\n![Flow](https://example.com/flow.png)",
+        retrieval_method="http",
+        authenticated=False,
+        image_urls=["https://example.com/flow.png"],
+    )
+    visual = PageVisual(
+        data=b"\x89PNG\r\n\x1a\nflow",
+        mime_type="image/png",
+        label="Flow",
+        source_url="https://example.com/flow.png",
+    )
+
+    async with create_client_server_memory_streams() as (
+        client_streams,
+        server_streams,
+    ):
+        server = mcp._lowlevel_server
+        init_options = InitializationOptions(
+            server_name="ContextPortal",
+            server_version="0.1.0",
+            capabilities=server.get_capabilities(
+                notification_options=None, experimental_capabilities={}
+            ),
+        )
+        server_task = asyncio.create_task(
+            server.run(server_streams[0], server_streams[1], init_options)
+        )
+        try:
+            async with ClientSession(client_streams[0], client_streams[1]) as session:
+                await session.initialize()
+                with patch(
+                    "app.mcp.server.get_context_with_images",
+                    new_callable=AsyncMock,
+                    return_value=VisualContext(context=context, visuals=[visual]),
+                ):
+                    result = await session.call_tool(
+                        "fetch_context", {"url": "https://example.com/docs"}
+                    )
+
+                assert not result.is_error
+                text_blocks = [b for b in result.content if b.type == "text"]
+                image_blocks = [b for b in result.content if b.type == "image"]
+                assert "![Flow](https://example.com/flow.png)" in text_blocks[0].text
+                assert any(
+                    "Image 1 — Flow (https://example.com/flow.png)" in block.text
+                    for block in text_blocks
+                )
+                assert len(image_blocks) == 1
+                assert image_blocks[0].mime_type == "image/png"
+                assert b64decode(image_blocks[0].data) == visual.data
         finally:
             server_task.cancel()
             try:

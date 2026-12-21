@@ -353,6 +353,8 @@ Found a bug? Have a feature idea? [Open an issue](https://github.com/NavadeepDj/
 
 ## 📚 Documentation
 
+The website includes a developer guide at `/developers`. See the [website development instructions](frontend/README.md) to preview it locally.
+
 ### Core
 | Document | Description |
 |----------|-------------|

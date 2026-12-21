@@ -1,4 +1,5 @@
 import React from "react";
+import Link from "next/link";
 import { Terminal } from "lucide-react";
 import { GithubIcon } from "@/ui/icons";
 
@@ -18,7 +19,10 @@ export const Footer = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-6 text-xs text-zinc-400">
+        <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-3 text-xs text-zinc-400">
+          <Link href="/developers" className="rounded-sm transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-blue-400">
+            Developers
+          </Link>
           <a
             href="https://github.com/NavadeepDj/ContextPortal"
             target="_blank"
@@ -35,7 +39,7 @@ export const Footer = () => {
             className="hover:text-white transition-colors flex items-center gap-1"
           >
             <Terminal className="h-3.5 w-3.5" />
-            PyPI (v0.3.0)
+            PyPI
           </a>
           <a
             href="https://github.com/NavadeepDj/ContextPortal/blob/main/LICENSE"

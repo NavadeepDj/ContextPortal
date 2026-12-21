@@ -112,7 +112,7 @@ export const TrustSection = () => {
               </div>
             </div>
             <div className="flex flex-wrap gap-2 py-4">
-              {["Python 3.12+", "MCP Server", "MIT", "v0.3.0"].map((t) => (
+              {["Python 3.12+", "MCP Server", "MIT"].map((t) => (
                 <span key={t} className="rounded-full border border-zinc-800 bg-zinc-900/60 px-2.5 py-0.5 font-mono text-[11px] text-zinc-400">
                   {t}
                 </span>

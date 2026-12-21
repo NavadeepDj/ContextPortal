@@ -76,8 +76,6 @@ export const HeroSection = () => {
         >
           <Sparkles className="h-3.5 w-3.5" />
           <span className="font-semibold">The authenticated fetch layer for AI agents</span>
-          <span className="text-zinc-600">•</span>
-          <span className="text-zinc-300">v0.3.0</span>
         </motion.div>
 
         {/* Wordmark overlapping the portal */}

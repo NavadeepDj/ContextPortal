@@ -25,7 +25,7 @@ const tools = [
   {
     name: "fetch_context(url)",
     description:
-      "Get Markdown from a public or protected page. With the inline-image update, images stay in place in the Markdown and up to six PNG, JPEG, GIF, or WebP files are attached.",
+      "Get Markdown from a public or protected page. Inline image links stay in place, and up to six downloadable PNG, JPEG, GIF, or WebP files are attached.",
   },
   {
     name: "fetch_visual_context(url)",
@@ -137,14 +137,14 @@ contextportal doctor`} />
                 ))}
               </dl>
               <p className="mt-4">
-                Inline image attachments in <InlineCode>fetch_context</InlineCode> require a build from{" "}
+                Use ContextPortal 0.7.0 or later for{" "}
                 <a
                   href={`${repository}/blob/main/docs/images-in-fetch-context.md`}
                   className="text-blue-300 underline underline-offset-4 hover:text-blue-200"
                 >
-                  GitHub main
+                  inline image attachments
                 </a>{" "}
-                that includes the update. PyPI version 0.6.0 provides <InlineCode>fetch_visual_context</InlineCode> for page images and canvas or SVG charts.
+                in <InlineCode>fetch_context</InlineCode>. Use <InlineCode>fetch_visual_context</InlineCode> for canvas and inline SVG charts rendered in the browser.
               </p>
               <CodeExample
                 label="Try inline image retrieval"

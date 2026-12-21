@@ -65,10 +65,14 @@ async def test_mcp_fetch_context(mock_get_context):
                 # 5. List tools and verify our tools are registered
                 tools_response = await session.list_tools()
                 assert len(tools_response.tools) == 3
-                tool_names = [t.name for t in tools_response.tools]
-                assert "fetch_context" in tool_names
-                assert "search_context" in tool_names
-                assert "fetch_visual_context" in tool_names
+                tools = {tool.name: tool for tool in tools_response.tools}
+                assert set(tools) == {
+                    "fetch_context", "search_context", "fetch_visual_context"
+                }
+                assert "inline image links" in (tools["fetch_context"].description or "")
+                visual_description = tools["fetch_visual_context"].description or ""
+                assert "Chrome" in visual_description
+                assert "canvas" in visual_description and "SVG" in visual_description
 
                 # 6. Call the tool and verify it delegates to get_context
                 result = await session.call_tool(

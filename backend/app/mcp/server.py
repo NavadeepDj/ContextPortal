@@ -24,11 +24,10 @@ mcp = MCPServer(
         "pages behind login walls, SSO portals, and authenticated dashboards.\n"
         "\n"
         "EFFICIENT USAGE (aim for 1–2 tool calls total):\n"
-        "• Know the URL? → call fetch_context directly. One call. Done.\n"
-        "• fetch_context also returns the page's images (diagrams, flowcharts, photos) "
-        "alongside the text when they can be downloaded.\n"
-        "• Need charts or canvas/SVG visuals rendered in the page, or fetch_context "
-        "returned no images? → call fetch_visual_context for the page URL.\n"
+        "• Know the URL? → call fetch_context for Markdown and up to six "
+        "downloadable images in one call.\n"
+        "• Need a browser-rendered canvas or inline SVG chart, or an image that "
+        "fetch_context did not attach? → call fetch_visual_context for the page URL.\n"
         "• Don't know the URL? → call search_context ONCE with a simple, "
         "natural query, pick the best URL from results, then call "
         "fetch_context on it. Two calls. Done.\n"
@@ -58,12 +57,10 @@ def _format_context(result: ContextResult) -> str:
 
 @mcp.tool()
 async def fetch_context(url: str) -> CallToolResult:
-    """Fetch clean markdown content and the page's images from any URL.
+    """Fetch page text and embedded images from an HTTP or HTTPS URL.
 
-    Returns the page text as Markdown, plus the page's images (diagrams,
-    flowcharts, photos) as PNG, JPEG, GIF, or WebP blocks when they can be
-    downloaded. Images keep their place in the Markdown and are listed with
-    their source URLs.
+    Returns the page text as Markdown with inline image links. Attaches up to
+    six downloadable PNG, JPEG, GIF, or WebP images, with labels and source URLs.
 
     Handles authentication automatically using the user's saved browser
     session — works on SSO-protected portals, login-walled dashboards,
@@ -80,8 +77,8 @@ async def fetch_context(url: str) -> CallToolResult:
     site refuses access, it reports access_denied. Browser results can show
     Unverified when the page loaded without an observable sign-in challenge.
 
-    For charts or canvas/SVG visuals rendered in the page, or when no images
-    were returned, use fetch_visual_context instead.
+    Use fetch_visual_context for browser-rendered visuals such as canvas and
+    inline SVG charts, or to try capturing a needed image that was not attached.
     """
     if not url:
         raise ValueError("url is required")
@@ -144,10 +141,11 @@ def _context_result(visual_context: VisualContext) -> CallToolResult:
 
 @mcp.tool()
 async def fetch_visual_context(url: str) -> CallToolResult:
-    """Fetch Markdown and up to six images or charts from one page URL.
+    """Open a page in Chrome and return Markdown with up to six visuals.
 
-    Use when the user asks about embedded images, diagrams, or charts. Uses the
-    saved Chrome session, including for protected pages. Returns original
+    Use for browser-rendered visuals such as canvas and inline SVG charts, or
+    to try capturing a needed image that fetch_context did not attach. Uses
+    the saved Chrome session, including for protected pages. Returns original
     PNG, JPEG, GIF, and WebP images and PNG captures of rendered charts.
     Image interpretation requires a client and model with vision support.
     """

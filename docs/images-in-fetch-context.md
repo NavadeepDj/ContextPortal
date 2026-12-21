@@ -1,6 +1,6 @@
 # Images in `fetch_context`
 
-> **Unreleased (after v0.6.0)**: `fetch_context` returns the page's images with its text, and the Markdown keeps images in place.
+In ContextPortal 0.7.0 and later, `fetch_context` returns the page's images with its text, and the Markdown keeps images in place.
 
 ## Overview
 
